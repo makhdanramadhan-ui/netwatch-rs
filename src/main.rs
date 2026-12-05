@@ -6,8 +6,13 @@ use crossterm::terminal::{
 };
 use netwatch_rs::app::{AppState, CaptureStatus};
 use netwatch_rs::capture::{self, CaptureOutcome, CaptureSource};
-use netwatch_rs::detector::AnomalyEngine;
-use netwatch_rs::parser::{format_bytes, format_clock, parse};
+use netwatch_rs::config::{resolve_detector_config, DetectorOverrides};
+use netwatch_rs::detector::{Alert, AnomalyEngine, AnomalyKind, Severity};
+use netwatch_rs::parser::{
+    format_bytes, parse_l4_payload_with_inspector, parse_with_inspector, TcpStreamInspector,
+};
+use netwatch_rs::reassembly::{FragmentAction, FragmentReassembler};
+use netwatch_rs::timefmt::TimeFormatter;
 use netwatch_rs::ui;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -37,6 +42,48 @@ struct Args {
 
     #[arg(short, long, value_name = "FILE")]
     export: Option<PathBuf>,
+
+    #[arg(long, conflicts_with = "tz")]
+    utc: bool,
+
+    #[arg(long, value_name = "IANA", conflicts_with = "utc")]
+    tz: Option<String>,
+
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    #[arg(long)]
+    adaptive: bool,
+
+    #[arg(long, value_name = "N")]
+    port_scan_ports: Option<usize>,
+
+    #[arg(long, value_name = "SECS")]
+    port_scan_window: Option<f64>,
+
+    #[arg(long, value_name = "N")]
+    syn_spike_count: Option<usize>,
+
+    #[arg(long, value_name = "SECS")]
+    syn_spike_window: Option<f64>,
+
+    #[arg(long, value_name = "N")]
+    dns_burst_count: Option<usize>,
+
+    #[arg(long, value_name = "SECS")]
+    dns_burst_window: Option<f64>,
+
+    #[arg(long, value_name = "SECS")]
+    cooldown: Option<f64>,
+
+    #[arg(long, value_name = "K")]
+    adaptive_k: Option<f64>,
+
+    #[arg(long, value_name = "N")]
+    adaptive_warmup_samples: Option<usize>,
+
+    #[arg(long, value_name = "ALPHA")]
+    adaptive_alpha: Option<f64>,
 }
 
 fn main() -> ExitCode {
@@ -51,6 +98,23 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args = Args::parse();
+    let time_fmt = TimeFormatter::from_args(args.utc, args.tz.as_deref())?;
+    let detector_config = resolve_detector_config(
+        args.config.as_deref(),
+        DetectorOverrides {
+            port_scan_ports: args.port_scan_ports,
+            port_scan_window: args.port_scan_window,
+            syn_spike_count: args.syn_spike_count,
+            syn_spike_window: args.syn_spike_window,
+            dns_burst_count: args.dns_burst_count,
+            dns_burst_window: args.dns_burst_window,
+            cooldown: args.cooldown,
+            adaptive: if args.adaptive { Some(true) } else { None },
+            adaptive_k: args.adaptive_k,
+            adaptive_warmup_samples: args.adaptive_warmup_samples,
+            adaptive_alpha: args.adaptive_alpha,
+        },
+    )?;
     let source = match args.pcap {
         Some(path) => {
             if !path.is_file() {
@@ -77,7 +141,7 @@ fn run() -> Result<(), String> {
         CaptureSource::Live(name) => name.clone(),
         CaptureSource::File(path) => format!("file:{}", path),
     };
-    let state = Arc::new(AppState::new(interface_label, args.export));
+    let state = Arc::new(AppState::new(interface_label, args.export, time_fmt));
     let (tx, rx) = sync_channel(QUEUE_CAPACITY);
 
     let capture_state = Arc::clone(&state);
@@ -97,15 +161,58 @@ fn run() -> Result<(), String> {
 
     let process_state = Arc::clone(&state);
     let process_thread = thread::spawn(move || {
-        let mut detector = AnomalyEngine::default();
+        let mut detector = AnomalyEngine::new(detector_config);
+        let mut reassembler = FragmentReassembler::default();
+        let mut tcp_inspector = TcpStreamInspector::default();
         while let Ok(raw) = rx.recv() {
-            match parse(&raw) {
-                Ok(event) => {
-                    let alerts = detector.observe(&event);
-                    process_state.on_packet(event, &alerts);
+            match reassembler.process(raw.timestamp_ms(), raw.link, &raw.data) {
+                Ok(FragmentAction::PassThrough) => {
+                    match parse_with_inspector(&raw, Some(&mut tcp_inspector)) {
+                        Ok(event) => {
+                            let alerts = detector.observe(&event);
+                            process_state.on_packet(event, &alerts);
+                        }
+                        Err(_) => process_state.record_parse_error(),
+                    }
+                }
+                Ok(FragmentAction::Pending) | Ok(FragmentAction::Dropped) => {}
+                Ok(FragmentAction::OverlapAlert { src_ip, detail }) => {
+                    process_state.record_alert(Alert {
+                        timestamp_ms: raw.timestamp_ms(),
+                        timestamp: None,
+                        severity: Severity::Warn,
+                        kind: AnomalyKind::FragmentOverlap,
+                        source_ip: src_ip,
+                        detail,
+                    });
+                }
+                Ok(FragmentAction::Reassembled {
+                    src_ip,
+                    dst_ip,
+                    ttl,
+                    protocol,
+                    payload,
+                }) => {
+                    match parse_l4_payload_with_inspector(
+                        raw.timestamp_ms(),
+                        src_ip,
+                        dst_ip,
+                        ttl,
+                        protocol,
+                        &payload,
+                        payload.len() as u32,
+                        Some(&mut tcp_inspector),
+                    ) {
+                        Ok(event) => {
+                            let alerts = detector.observe(&event);
+                            process_state.on_packet(event, &alerts);
+                        }
+                        Err(_) => process_state.record_parse_error(),
+                    }
                 }
                 Err(_) => process_state.record_parse_error(),
             }
+            process_state.update_fragment_stats(reassembler.stats());
         }
     });
 
@@ -213,10 +320,18 @@ fn print_summary(state: &AppState) {
             format_bytes(talker.bytes)
         );
     }
+    for entry in snapshot.stats.top_domains.iter().take(5) {
+        println!(
+            "domain {} [{}] -> {}",
+            entry.domain,
+            entry.source.as_str(),
+            entry.count
+        );
+    }
     for alert in &snapshot.alerts {
         println!(
             "alert [{}] {} {} {} {}",
-            format_clock(alert.timestamp_ms),
+            snapshot.time_fmt.format_clock(alert.timestamp_ms),
             alert.severity.as_str(),
             alert.kind.as_str(),
             alert.source_ip,

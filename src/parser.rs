@@ -1,8 +1,33 @@
-use etherparse::{InternetSlice, SlicedPacket, TransportSlice};
+use etherparse::{
+    Icmpv4Slice, Icmpv6Slice, InternetSlice, SlicedPacket, TcpSlice, TransportSlice, UdpSlice,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_TLS_BUFFER_BYTES: usize = 4096;
+const MAX_INSPECTOR_FLOWS: usize = 512;
+const INSPECTOR_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DomainSource {
+    Dns,
+    Sni,
+    Http,
+}
+
+impl DomainSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DomainSource::Dns => "DNS",
+            DomainSource::Sni => "SNI",
+            DomainSource::Http => "HTTP",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -79,6 +104,8 @@ impl fmt::Display for TcpFlags {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PacketEvent {
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
     pub protocol: Protocol,
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
@@ -88,6 +115,10 @@ pub struct PacketEvent {
     pub icmp_type: Option<u8>,
     pub icmp_code: Option<u8>,
     pub dns_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_host: Option<String>,
     pub length: u32,
     pub ttl: Option<u8>,
 }
@@ -99,6 +130,18 @@ impl PacketEvent {
 
     pub fn time_secs(&self) -> f64 {
         self.timestamp_ms as f64 / 1000.0
+    }
+
+    pub fn domain(&self) -> Option<(&str, DomainSource)> {
+        if let Some(q) = &self.dns_query {
+            Some((q.as_str(), DomainSource::Dns))
+        } else if let Some(sni) = &self.tls_sni {
+            Some((sni.as_str(), DomainSource::Sni))
+        } else if let Some(host) = &self.http_host {
+            Some((host.as_str(), DomainSource::Http))
+        } else {
+            None
+        }
     }
 
     pub fn endpoint(&self) -> String {
@@ -115,6 +158,12 @@ impl PacketEvent {
     pub fn detail(&self) -> String {
         if let Some(query) = &self.dns_query {
             return format!("Q: {}", query);
+        }
+        if let Some(sni) = &self.tls_sni {
+            return format!("SNI: {}", sni);
+        }
+        if let Some(host) = &self.http_host {
+            return format!("Host: {}", host);
         }
         if let Some(flags) = self.tcp_flags {
             return format!("[{}]", flags);
@@ -193,6 +242,13 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 pub fn parse(raw: &RawPacket) -> Result<PacketEvent, ParseError> {
+    parse_with_inspector(raw, None)
+}
+
+pub fn parse_with_inspector(
+    raw: &RawPacket,
+    inspector: Option<&mut TcpStreamInspector>,
+) -> Result<PacketEvent, ParseError> {
     let sliced = match raw.link {
         LinkType::Ethernet => SlicedPacket::from_ethernet(&raw.data),
         LinkType::Null => {
@@ -232,71 +288,422 @@ pub fn parse(raw: &RawPacket) -> Result<PacketEvent, ParseError> {
         _ => return Err(ParseError::MissingIp),
     };
 
-    let mut protocol = Protocol::Other;
-    let mut src_port = None;
-    let mut dst_port = None;
-    let mut tcp_flags = None;
-    let mut icmp_type = None;
-    let mut icmp_code = None;
-    let mut dns_query = None;
+    let timestamp_ms = raw.timestamp_ms();
+    let mut event = PacketEvent {
+        timestamp_ms,
+        timestamp: None,
+        protocol: Protocol::Other,
+        src_ip,
+        dst_ip,
+        src_port: None,
+        dst_port: None,
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        dns_query: None,
+        tls_sni: None,
+        http_host: None,
+        length: raw.original_len,
+        ttl,
+    };
 
-    match sliced.transport {
-        Some(TransportSlice::Tcp(tcp)) => {
-            src_port = Some(tcp.source_port());
-            dst_port = Some(tcp.destination_port());
+    if let Some(transport) = sliced.transport {
+        apply_transport_slice(transport, &mut event, inspector);
+    }
+
+    let _ = &sliced.link_exts;
+    Ok(event)
+}
+
+pub fn parse_l4_payload(
+    timestamp_ms: u64,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    ttl: Option<u8>,
+    ip_protocol: u8,
+    payload: &[u8],
+    length: u32,
+) -> Result<PacketEvent, ParseError> {
+    parse_l4_payload_with_inspector(
+        timestamp_ms,
+        src_ip,
+        dst_ip,
+        ttl,
+        ip_protocol,
+        payload,
+        length,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_l4_payload_with_inspector(
+    timestamp_ms: u64,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    ttl: Option<u8>,
+    ip_protocol: u8,
+    payload: &[u8],
+    length: u32,
+    inspector: Option<&mut TcpStreamInspector>,
+) -> Result<PacketEvent, ParseError> {
+    let mut event = PacketEvent {
+        timestamp_ms,
+        timestamp: None,
+        protocol: Protocol::Other,
+        src_ip,
+        dst_ip,
+        src_port: None,
+        dst_port: None,
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        dns_query: None,
+        tls_sni: None,
+        http_host: None,
+        length,
+        ttl,
+    };
+
+    let transport = match ip_protocol {
+        6 => TcpSlice::from_slice(payload)
+            .map(TransportSlice::Tcp)
+            .map_err(|_| ParseError::Malformed("reassembled tcp"))?,
+        17 => UdpSlice::from_slice(payload)
+            .map(TransportSlice::Udp)
+            .map_err(|_| ParseError::Malformed("reassembled udp"))?,
+        1 => Icmpv4Slice::from_slice(payload)
+            .map(TransportSlice::Icmpv4)
+            .map_err(|_| ParseError::Malformed("reassembled icmpv4"))?,
+        58 => Icmpv6Slice::from_slice(payload)
+            .map(TransportSlice::Icmpv6)
+            .map_err(|_| ParseError::Malformed("reassembled icmpv6"))?,
+        _ => return Ok(event),
+    };
+
+    apply_transport_slice(transport, &mut event, inspector);
+    Ok(event)
+}
+
+fn apply_transport_slice(
+    transport: TransportSlice<'_>,
+    event: &mut PacketEvent,
+    inspector: Option<&mut TcpStreamInspector>,
+) {
+    match transport {
+        TransportSlice::Tcp(tcp) => {
+            let src_port = tcp.source_port();
+            let dst_port = tcp.destination_port();
+            event.src_port = Some(src_port);
+            event.dst_port = Some(dst_port);
             let flags = TcpFlags {
                 syn: tcp.syn(),
                 ack: tcp.ack(),
                 fin: tcp.fin(),
                 rst: tcp.rst(),
             };
-            tcp_flags = Some(flags);
-            if is_dns_port(tcp.source_port(), tcp.destination_port()) {
-                protocol = Protocol::Dns;
-                if let Some(dns) = tcp_dns_payload(tcp.payload()) {
-                    dns_query = parse_dns_query(&dns);
+            event.tcp_flags = Some(flags);
+            let payload = tcp.payload();
+            if is_dns_port(src_port, dst_port) {
+                event.protocol = Protocol::Dns;
+                if let Some(dns) = tcp_dns_payload(payload) {
+                    event.dns_query = parse_dns_query(&dns);
                 }
             } else {
-                protocol = Protocol::Tcp;
+                event.protocol = Protocol::Tcp;
+                if let Some(insp) = inspector {
+                    let (sni, host) = insp.inspect(
+                        event.timestamp_ms,
+                        event.src_ip,
+                        src_port,
+                        event.dst_ip,
+                        dst_port,
+                        flags,
+                        payload,
+                    );
+                    event.tls_sni = sni;
+                    event.http_host = host;
+                } else {
+                    event.tls_sni = parse_tls_sni(payload);
+                    if event.tls_sni.is_none() {
+                        event.http_host = parse_http_host(payload);
+                    }
+                }
             }
         }
-        Some(TransportSlice::Udp(udp)) => {
-            src_port = Some(udp.source_port());
-            dst_port = Some(udp.destination_port());
-            protocol = Protocol::Udp;
+        TransportSlice::Udp(udp) => {
+            event.src_port = Some(udp.source_port());
+            event.dst_port = Some(udp.destination_port());
+            event.protocol = Protocol::Udp;
             if is_dns_port(udp.source_port(), udp.destination_port()) {
-                protocol = Protocol::Dns;
-                dns_query = parse_dns_query(udp.payload());
+                event.protocol = Protocol::Dns;
+                event.dns_query = parse_dns_query(udp.payload());
             }
         }
-        Some(TransportSlice::Icmpv4(icmp)) => {
-            protocol = Protocol::Icmp;
-            icmp_type = Some(icmp.type_u8());
-            icmp_code = Some(icmp.code_u8());
+        TransportSlice::Icmpv4(icmp) => {
+            event.protocol = Protocol::Icmp;
+            event.icmp_type = Some(icmp.type_u8());
+            event.icmp_code = Some(icmp.code_u8());
         }
-        Some(TransportSlice::Icmpv6(icmp)) => {
-            protocol = Protocol::Icmp;
-            icmp_type = Some(icmp.type_u8());
-            icmp_code = Some(icmp.code_u8());
+        TransportSlice::Icmpv6(icmp) => {
+            event.protocol = Protocol::Icmp;
+            event.icmp_type = Some(icmp.type_u8());
+            event.icmp_code = Some(icmp.code_u8());
         }
-        Some(TransportSlice::Igmp(_)) | None => {}
+        TransportSlice::Igmp(_) => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct TcpFlowKey {
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+}
+
+struct FlowBuffer {
+    created_ms: u64,
+    data: Vec<u8>,
+}
+
+pub struct TcpStreamInspector {
+    flows: HashMap<TcpFlowKey, FlowBuffer>,
+    order: VecDeque<TcpFlowKey>,
+    max_flows: usize,
+    max_buffer_bytes: usize,
+    timeout_ms: u64,
+}
+
+impl Default for TcpStreamInspector {
+    fn default() -> Self {
+        Self::new(
+            MAX_INSPECTOR_FLOWS,
+            MAX_TLS_BUFFER_BYTES,
+            INSPECTOR_TIMEOUT_MS,
+        )
+    }
+}
+
+impl TcpStreamInspector {
+    pub fn new(max_flows: usize, max_buffer_bytes: usize, timeout_ms: u64) -> Self {
+        Self {
+            flows: HashMap::new(),
+            order: VecDeque::new(),
+            max_flows,
+            max_buffer_bytes,
+            timeout_ms,
+        }
     }
 
-    let _ = &sliced.link_exts;
-    Ok(PacketEvent {
-        timestamp_ms: raw.timestamp_ms(),
-        protocol,
-        src_ip,
-        dst_ip,
-        src_port,
-        dst_port,
-        tcp_flags,
-        icmp_type,
-        icmp_code,
-        dns_query,
-        length: raw.original_len,
-        ttl,
-    })
+    pub fn active_flows(&self) -> usize {
+        self.flows.len()
+    }
+
+    pub fn expire(&mut self, now_ms: u64) {
+        while let Some(front) = self.order.front().copied() {
+            let Some(entry) = self.flows.get(&front) else {
+                self.order.pop_front();
+                continue;
+            };
+            if now_ms.saturating_sub(entry.created_ms) > self.timeout_ms {
+                self.order.pop_front();
+                self.flows.remove(&front);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect(
+        &mut self,
+        timestamp_ms: u64,
+        src_ip: IpAddr,
+        src_port: u16,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        flags: TcpFlags,
+        payload: &[u8],
+    ) -> (Option<String>, Option<String>) {
+        self.expire(timestamp_ms);
+        let key = TcpFlowKey {
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+        };
+
+        if flags.fin || flags.rst {
+            self.flows.remove(&key);
+            return (None, None);
+        }
+
+        if payload.is_empty() {
+            return (None, None);
+        }
+
+        if let Some(buf) = self.flows.get_mut(&key) {
+            let remaining = self.max_buffer_bytes.saturating_sub(buf.data.len());
+            let take = payload.len().min(remaining);
+            buf.data.extend_from_slice(&payload[..take]);
+            let sni = parse_tls_sni(&buf.data);
+            let host = if sni.is_none() {
+                parse_http_host(&buf.data)
+            } else {
+                None
+            };
+            if sni.is_some() || host.is_some() || buf.data.len() >= self.max_buffer_bytes {
+                self.flows.remove(&key);
+            }
+            return (sni, host);
+        }
+
+        if let Some(sni) = parse_tls_sni(payload) {
+            return (Some(sni), None);
+        }
+        if let Some(host) = parse_http_host(payload) {
+            return (None, Some(host));
+        }
+
+        if looks_like_partial_tls_or_http(payload) && payload.len() < self.max_buffer_bytes {
+            while self.flows.len() >= self.max_flows {
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                self.flows.remove(&old);
+            }
+            self.flows.insert(
+                key,
+                FlowBuffer {
+                    created_ms: timestamp_ms,
+                    data: payload.to_vec(),
+                },
+            );
+            self.order.push_back(key);
+        }
+
+        (None, None)
+    }
+}
+
+fn looks_like_partial_tls_or_http(payload: &[u8]) -> bool {
+    if payload.len() >= 2 && payload[0] == 0x16 && payload[1] == 0x03 {
+        return true;
+    }
+    const METHODS: [&[u8]; 9] = [
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+        b"TRACE ",
+    ];
+    METHODS.iter().any(|m| payload.starts_with(m))
+}
+
+pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
+    if payload.len() < 5 || payload[0] != 0x16 || payload[1] != 0x03 {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    let record = payload.get(5..5usize.checked_add(record_len)?)?;
+    if record.len() < 4 || record[0] != 0x01 {
+        return None;
+    }
+    let hs_len = ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | (record[3] as usize);
+    let ch = record.get(4..4usize.checked_add(hs_len)?)?;
+
+    let mut pos = 34usize;
+    let session_id_len = *ch.get(pos)? as usize;
+    pos = pos.checked_add(1)?.checked_add(session_id_len)?;
+
+    let cipher_len = u16::from_be_bytes([*ch.get(pos)?, *ch.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2)?.checked_add(cipher_len)?;
+
+    let comp_len = *ch.get(pos)? as usize;
+    pos = pos.checked_add(1)?.checked_add(comp_len)?;
+
+    let ext_total_len = u16::from_be_bytes([*ch.get(pos)?, *ch.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2)?;
+    let ext_end = pos.checked_add(ext_total_len)?;
+    let exts = ch.get(pos..ext_end)?;
+
+    let mut epos = 0usize;
+    while epos + 4 <= exts.len() {
+        let ext_type = u16::from_be_bytes([exts[epos], exts[epos + 1]]);
+        let ext_len = u16::from_be_bytes([exts[epos + 2], exts[epos + 3]]) as usize;
+        epos += 4;
+        let ext_data = exts.get(epos..epos.checked_add(ext_len)?)?;
+        if ext_type == 0x0000 {
+            return parse_sni_extension(ext_data);
+        }
+        epos += ext_len;
+    }
+    None
+}
+
+fn parse_sni_extension(ext_data: &[u8]) -> Option<String> {
+    if ext_data.len() < 2 {
+        return None;
+    }
+    let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+    let list = ext_data.get(2..2usize.checked_add(list_len)?)?;
+    let mut pos = 0usize;
+    while pos + 3 <= list.len() {
+        let name_type = list[pos];
+        let name_len = u16::from_be_bytes([list[pos + 1], list[pos + 2]]) as usize;
+        pos += 3;
+        let name_bytes = list.get(pos..pos.checked_add(name_len)?)?;
+        if name_type == 0x00 {
+            let name = std::str::from_utf8(name_bytes).ok()?;
+            if !name.is_empty() && name.len() <= 253 && !name.chars().any(char::is_whitespace) {
+                return Some(name.to_ascii_lowercase());
+            }
+            return None;
+        }
+        pos += name_len;
+    }
+    None
+}
+
+pub fn parse_http_host(payload: &[u8]) -> Option<String> {
+    if !looks_like_partial_tls_or_http(payload) || payload.starts_with(&[0x16, 0x03]) {
+        return None;
+    }
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut lines = text.split('\n');
+    let request_line = lines.next()?.trim_end_matches('\r');
+    if !request_line.contains(" HTTP/1.") {
+        return None;
+    }
+    for line in lines.take(64) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                let raw = value.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let host = if raw.starts_with('[') {
+                    raw.to_ascii_lowercase()
+                } else {
+                    raw.split(':').next().unwrap_or(raw).to_ascii_lowercase()
+                };
+                if !host.is_empty() && host.len() <= 253 {
+                    return Some(host);
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 fn is_dns_port(src: u16, dst: u16) -> bool {
@@ -496,5 +903,122 @@ mod tests {
     fn rejects_truncated_frame() {
         let raw = RawPacket::new(UNIX_EPOCH, LinkType::Ethernet, vec![0; 8], 8);
         assert!(parse(&raw).is_err());
+    }
+
+    fn tls_client_hello(sni: &str) -> Vec<u8> {
+        let sni_bytes = sni.as_bytes();
+        let entry_len = 3 + sni_bytes.len();
+        let list_len = entry_len;
+        let ext_data_len = 2 + list_len;
+        let ext_len = 4 + ext_data_len;
+
+        let mut ch = Vec::new();
+        ch.extend_from_slice(&[0x03, 0x03]);
+        ch.extend_from_slice(&[0xAA; 32]);
+        ch.push(0);
+        ch.extend_from_slice(&2u16.to_be_bytes());
+        ch.extend_from_slice(&[0x13, 0x01]);
+        ch.push(1);
+        ch.push(0);
+        ch.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        ch.extend_from_slice(&0u16.to_be_bytes());
+        ch.extend_from_slice(&(ext_data_len as u16).to_be_bytes());
+        ch.extend_from_slice(&(list_len as u16).to_be_bytes());
+        ch.push(0);
+        ch.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        ch.extend_from_slice(sni_bytes);
+
+        let hs_len = ch.len();
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&((4 + hs_len) as u16).to_be_bytes());
+        record.push(0x01);
+        record.push(((hs_len >> 16) & 0xFF) as u8);
+        record.push(((hs_len >> 8) & 0xFF) as u8);
+        record.push((hs_len & 0xFF) as u8);
+        record.extend_from_slice(&ch);
+        record
+    }
+
+    #[test]
+    fn extracts_tls_sni_on_any_tcp_port_and_across_segments() {
+        let hello = tls_client_hello("api.Example.COM");
+        assert_eq!(parse_tls_sni(&hello).as_deref(), Some("api.example.com"));
+
+        let split = hello.len() / 2;
+        let mut frame1 = Vec::new();
+        PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1])
+            .ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+            .tcp(52000, 8443, 1, 65535)
+            .write(&mut frame1, &hello[..split])
+            .unwrap();
+        let mut frame2 = Vec::new();
+        PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1])
+            .ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+            .tcp(52000, 8443, 1 + split as u32, 65535)
+            .write(&mut frame2, &hello[split..])
+            .unwrap();
+
+        let mut inspector = TcpStreamInspector::default();
+        let ev1 = parse_with_inspector(
+            &RawPacket::new(
+                UNIX_EPOCH + Duration::from_secs(1),
+                LinkType::Ethernet,
+                frame1,
+                80,
+            ),
+            Some(&mut inspector),
+        )
+        .unwrap();
+        assert_eq!(ev1.tls_sni, None);
+        assert_eq!(inspector.active_flows(), 1);
+
+        let ev2 = parse_with_inspector(
+            &RawPacket::new(
+                UNIX_EPOCH + Duration::from_secs(2),
+                LinkType::Ethernet,
+                frame2,
+                80,
+            ),
+            Some(&mut inspector),
+        )
+        .unwrap();
+        assert_eq!(ev2.tls_sni.as_deref(), Some("api.example.com"));
+        assert_eq!(inspector.active_flows(), 0);
+    }
+
+    #[test]
+    fn extracts_http_host_header() {
+        let req = b"GET /index.html HTTP/1.1\r\nHost: Docs.Rs:8080\r\nUser-Agent: test\r\n\r\n";
+        assert_eq!(parse_http_host(req).as_deref(), Some("docs.rs"));
+    }
+
+    #[test]
+    fn malformed_tls_and_http_never_panic() {
+        let mut cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x16],
+            vec![0x16, 0x03, 0x01, 0xFF, 0xFF],
+            vec![0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0xFF, 0xFF, 0xFF],
+            vec![0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00],
+            b"GET / HTTP/1.1\r\nHost: \r\n\r\n".to_vec(),
+            b"GET /\xff\xfe HTTP/1.1\r\nHost: bad\r\n".to_vec(),
+            b"POST /api\r\nHost: no-http-version\r\n\r\n".to_vec(),
+        ];
+        let full = tls_client_hello("example.org");
+        for cut in 0..full.len() {
+            cases.push(full[..cut].to_vec());
+        }
+        let mut mutated = full.clone();
+        for i in 0..mutated.len() {
+            mutated[i] ^= 0xFF;
+            cases.push(mutated.clone());
+            mutated[i] ^= 0xFF;
+        }
+        for case in &cases {
+            let _ = parse_tls_sni(case);
+            let _ = parse_http_host(case);
+        }
     }
 }

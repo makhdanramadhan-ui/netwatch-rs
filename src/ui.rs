@@ -1,10 +1,10 @@
 use crate::app::{AppSnapshot, AppState, Tab};
-use crate::parser::{format_bytes, format_clock, Protocol};
+use crate::parser::{format_bytes, Protocol};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, Wrap};
 use ratatui::Frame;
 
 const ACCENT: Color = Color::Cyan;
@@ -110,7 +110,11 @@ fn render_dashboard(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
 
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .constraints([
+            Constraint::Percentage(28),
+            Constraint::Percentage(36),
+            Constraint::Percentage(36),
+        ])
         .split(columns[0]);
     let right = Layout::default()
         .direction(Direction::Vertical)
@@ -119,6 +123,7 @@ fn render_dashboard(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
 
     render_sparkline(frame, left[0], snapshot);
     render_talkers(frame, left[1], snapshot);
+    render_domains(frame, left[2], snapshot);
     render_protocols(frame, right[0], snapshot);
     render_alerts(frame, right[1], snapshot);
 }
@@ -180,8 +185,43 @@ fn render_talkers(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
     frame.render_widget(table, area);
 }
 
+fn render_domains(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
+    let rows: Vec<Row> = snapshot
+        .stats
+        .top_domains
+        .iter()
+        .map(|entry| {
+            Row::new(vec![
+                Cell::from(entry.domain.clone()),
+                Cell::from(entry.source.as_str()),
+                Cell::from(entry.count.to_string()),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(60),
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+        ],
+    )
+    .header(
+        Row::new(vec!["DOMAIN", "SOURCE", "HITS"])
+            .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD))
+            .bottom_margin(1),
+    )
+    .block(
+        Block::default()
+            .title(" TOP DOMAINS (60s) ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(table, area);
+}
+
 fn render_protocols(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
-    let lines: Vec<Line> = snapshot
+    let mut lines: Vec<Line> = snapshot
         .stats
         .protocols
         .iter()
@@ -199,6 +239,17 @@ fn render_protocols(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
             ])
         })
         .collect();
+    let frags = snapshot.stats.fragment_stats;
+    lines.push(Line::from(vec![
+        Span::styled(
+            "FRAGS ",
+            Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "reassembled:{} timeout:{} dropped:{}",
+            frags.reassembled_datagrams, frags.timed_out_fragments, frags.dropped_fragments
+        )),
+    ]));
     let paragraph = Paragraph::new(lines).block(
         Block::default()
             .title(" PROTOCOL DISTRIBUTION (60s) ")
@@ -220,7 +271,7 @@ fn render_alerts(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
         };
         lines.push(Line::from(vec![
             Span::styled(
-                format!("[{}] ", format_clock(alert.timestamp_ms)),
+                format!("[{}] ", snapshot.time_fmt.format_clock(alert.timestamp_ms)),
                 Style::default().fg(MUTED),
             ),
             Span::styled(
@@ -237,7 +288,7 @@ fn render_alerts(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
             Style::default().fg(MUTED),
         )));
     }
-    let paragraph = Paragraph::new(lines).block(
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .title(format!(
                 " SECURITY ALERTS ({}) {} ",
@@ -260,7 +311,7 @@ fn render_packets(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
         .map(|packet| {
             let color = protocol_color(packet.protocol);
             Row::new(vec![
-                Cell::from(format_clock(packet.timestamp_ms)),
+                Cell::from(snapshot.time_fmt.format_clock(packet.timestamp_ms)),
                 Cell::from(Span::styled(
                     packet.protocol.as_str(),
                     Style::default().fg(color),
@@ -280,9 +331,9 @@ fn render_packets(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(13),
+            Constraint::Length(20),
             Constraint::Length(7),
-            Constraint::Percentage(48),
+            Constraint::Percentage(45),
             Constraint::Percentage(27),
             Constraint::Length(10),
         ],

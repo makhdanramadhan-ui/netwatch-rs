@@ -1,6 +1,8 @@
 use crate::detector::Alert;
-use crate::parser::{format_clock, PacketEvent, Protocol};
+use crate::parser::{PacketEvent, Protocol};
+use crate::reassembly::FragmentStats;
 use crate::stats::{StatsSnapshot, TrafficStats};
+use crate::timefmt::TimeFormatter;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -92,6 +94,8 @@ impl CaptureStatus {
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionReport {
     pub generated_at_ms: u64,
+    pub generated_at: String,
+    pub timezone: String,
     pub interface: String,
     pub status: CaptureStatus,
     pub filter: ProtocolFilter,
@@ -112,6 +116,7 @@ pub struct AppSnapshot {
     pub interface: String,
     pub prompt: Option<String>,
     pub export_message: Option<String>,
+    pub time_fmt: TimeFormatter,
 }
 
 struct Inner {
@@ -129,6 +134,7 @@ struct Inner {
     prompt: Option<String>,
     export_path: Option<PathBuf>,
     export_message: Option<String>,
+    time_fmt: TimeFormatter,
 }
 
 impl Default for Inner {
@@ -148,6 +154,7 @@ impl Default for Inner {
             prompt: None,
             export_path: None,
             export_message: None,
+            time_fmt: TimeFormatter::default(),
         }
     }
 }
@@ -158,10 +165,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(interface: String, export_path: Option<PathBuf>) -> Self {
+    pub fn new(interface: String, export_path: Option<PathBuf>, time_fmt: TimeFormatter) -> Self {
         let inner = Inner {
             interface,
             export_path,
+            time_fmt,
             ..Inner::default()
         };
         Self {
@@ -191,6 +199,18 @@ impl AppState {
 
     pub fn record_queue_drop(&self, count: u64) {
         self.write().stats.record_queue_drop(count);
+    }
+
+    pub fn record_alert(&self, alert: Alert) {
+        let mut inner = self.write();
+        inner.alerts.push_back(alert);
+        while inner.alerts.len() > MAX_ALERTS {
+            inner.alerts.pop_front();
+        }
+    }
+
+    pub fn update_fragment_stats(&self, stats: FragmentStats) {
+        self.write().stats.set_fragment_stats(stats);
     }
 
     pub fn set_status(&self, status: CaptureStatus) {
@@ -225,6 +245,7 @@ impl AppState {
             interface: inner.interface.clone(),
             prompt: inner.prompt.clone(),
             export_message: inner.export_message.clone(),
+            time_fmt: inner.time_fmt.clone(),
         }
     }
 
@@ -308,17 +329,39 @@ impl AppState {
         &self.stop
     }
     pub fn export_to(&self, path: &Path) -> Result<(), String> {
-        let report = {
+        let (report, time_fmt) = {
             let inner = self.read();
-            SessionReport {
-                generated_at_ms: now_ms(),
+            let now = now_ms();
+            let alerts: Vec<Alert> = inner
+                .alerts
+                .iter()
+                .map(|alert| {
+                    let mut cloned = alert.clone();
+                    cloned.timestamp = Some(inner.time_fmt.format_iso(alert.timestamp_ms));
+                    cloned
+                })
+                .collect();
+            let recent_packets: Vec<PacketEvent> = inner
+                .packets
+                .iter()
+                .map(|packet| {
+                    let mut cloned = packet.clone();
+                    cloned.timestamp = Some(inner.time_fmt.format_iso(packet.timestamp_ms));
+                    cloned
+                })
+                .collect();
+            let report = SessionReport {
+                generated_at_ms: now,
+                generated_at: inner.time_fmt.format_iso(now),
+                timezone: inner.time_fmt.zone_name(),
                 interface: inner.interface.clone(),
                 status: inner.status.clone(),
                 filter: inner.filter,
                 summary: inner.stats.snapshot(),
-                alerts: inner.alerts.iter().cloned().collect(),
-                recent_packets: inner.packets.iter().cloned().collect(),
-            }
+                alerts,
+                recent_packets,
+            };
+            (report, inner.time_fmt.clone())
         };
 
         let is_csv = path
@@ -337,7 +380,7 @@ impl AppState {
                 writeln!(
                     writer,
                     "{},{},{},{},{}",
-                    format_clock(alert.timestamp_ms),
+                    time_fmt.format_iso(alert.timestamp_ms),
                     alert.severity.as_str(),
                     alert.kind.as_str(),
                     alert.source_ip,

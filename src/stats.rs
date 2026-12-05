@@ -1,4 +1,5 @@
-use crate::parser::{PacketEvent, Protocol};
+use crate::parser::{DomainSource, PacketEvent, Protocol};
+use crate::reassembly::FragmentStats;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -21,6 +22,13 @@ pub struct Talker {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct DomainEntry {
+    pub domain: String,
+    pub source: DomainSource,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StatsSnapshot {
     pub pps: u64,
     pub bytes_per_sec: u64,
@@ -29,8 +37,10 @@ pub struct StatsSnapshot {
     pub sparkline: Vec<u64>,
     pub protocols: Vec<ProtocolShare>,
     pub top_talkers: Vec<Talker>,
+    pub top_domains: Vec<DomainEntry>,
     pub parse_errors: u64,
     pub queue_drops: u64,
+    pub fragment_stats: FragmentStats,
 }
 
 impl Default for StatsSnapshot {
@@ -50,8 +60,10 @@ impl Default for StatsSnapshot {
                 })
                 .collect(),
             top_talkers: Vec::new(),
+            top_domains: Vec::new(),
             parse_errors: 0,
             queue_drops: 0,
+            fragment_stats: FragmentStats::default(),
         }
     }
 }
@@ -71,14 +83,23 @@ struct Sample {
     bytes: u64,
 }
 
+#[derive(Clone)]
+struct DomainSample {
+    second: u64,
+    domain: String,
+    source: DomainSource,
+}
+
 #[derive(Default)]
 pub struct TrafficStats {
     buckets: VecDeque<SecondBucket>,
     samples: VecDeque<Sample>,
+    domain_samples: VecDeque<DomainSample>,
     total_packets: u64,
     total_bytes: u64,
     parse_errors: u64,
     queue_drops: u64,
+    fragment_stats: FragmentStats,
 }
 
 impl TrafficStats {
@@ -97,6 +118,13 @@ impl TrafficStats {
             src_ip: event.src_ip,
             bytes: event.length as u64,
         });
+        if let Some((domain, source)) = event.domain() {
+            self.domain_samples.push_back(DomainSample {
+                second,
+                domain: domain.to_string(),
+                source,
+            });
+        }
         self.prune_samples(second);
         self.total_packets += 1;
         self.total_bytes += event.length as u64;
@@ -108,6 +136,10 @@ impl TrafficStats {
 
     pub fn record_queue_drop(&mut self, count: u64) {
         self.queue_drops += count;
+    }
+
+    pub fn set_fragment_stats(&mut self, stats: FragmentStats) {
+        self.fragment_stats = stats;
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
@@ -159,6 +191,23 @@ impl TrafficStats {
         top_talkers.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.packets.cmp(&a.packets)));
         top_talkers.truncate(8);
 
+        let mut domains: HashMap<(String, DomainSource), u64> = HashMap::new();
+        for sample in &self.domain_samples {
+            *domains
+                .entry((sample.domain.clone(), sample.source))
+                .or_insert(0) += 1;
+        }
+        let mut top_domains: Vec<DomainEntry> = domains
+            .into_iter()
+            .map(|((domain, source), count)| DomainEntry {
+                domain,
+                source,
+                count,
+            })
+            .collect();
+        top_domains.sort_by(|a, b| b.count.cmp(&a.count).then(a.domain.cmp(&b.domain)));
+        top_domains.truncate(8);
+
         StatsSnapshot {
             pps: current.packets,
             bytes_per_sec: current.bytes,
@@ -167,8 +216,10 @@ impl TrafficStats {
             sparkline,
             protocols,
             top_talkers,
+            top_domains,
             parse_errors: self.parse_errors,
             queue_drops: self.queue_drops,
+            fragment_stats: self.fragment_stats,
         }
     }
 
@@ -184,6 +235,7 @@ impl TrafficStats {
         if gap >= WINDOW_SECS as u64 {
             self.buckets.clear();
             self.samples.clear();
+            self.domain_samples.clear();
         } else {
             for value in (last + 1)..=second {
                 self.buckets.push_back(empty_bucket(value));
@@ -206,6 +258,16 @@ impl TrafficStats {
         while self.samples.len() > MAX_SAMPLES {
             self.samples.pop_front();
         }
+        while self
+            .domain_samples
+            .front()
+            .is_some_and(|sample| sample.second < cutoff)
+        {
+            self.domain_samples.pop_front();
+        }
+        while self.domain_samples.len() > MAX_SAMPLES {
+            self.domain_samples.pop_front();
+        }
     }
 }
 
@@ -227,6 +289,7 @@ mod tests {
     fn event(ms: u64, ip: [u8; 4], protocol: Protocol, bytes: u32) -> PacketEvent {
         PacketEvent {
             timestamp_ms: ms,
+            timestamp: None,
             protocol,
             src_ip: IpAddr::V4(Ipv4Addr::from(ip)),
             dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
@@ -239,6 +302,8 @@ mod tests {
             icmp_type: None,
             icmp_code: None,
             dns_query: None,
+            tls_sni: None,
+            http_host: None,
             length: bytes,
             ttl: Some(64),
         }

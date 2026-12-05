@@ -111,8 +111,7 @@ fn windows_system_timezone() -> Option<TimeZone> {
         return None;
     }
     let mut geo_name = vec![0u16; required as usize + 1];
-    let copied =
-        unsafe { GetUserDefaultGeoName(geo_name.as_mut_ptr(), geo_name.len() as i32) };
+    let copied = unsafe { GetUserDefaultGeoName(geo_name.as_mut_ptr(), geo_name.len() as i32) };
     if copied <= 0 {
         return None;
     }

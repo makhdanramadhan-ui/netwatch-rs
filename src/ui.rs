@@ -90,11 +90,7 @@ fn render_header(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
             format_bytes(snapshot.stats.bytes_per_sec)
         )),
         Span::styled(
-            if snapshot.paused {
-                "PAUSED"
-            } else {
-                source
-            },
+            if snapshot.paused { "PAUSED" } else { source },
             Style::default()
                 .fg(if snapshot.paused {
                     WARNING
@@ -375,7 +371,6 @@ fn render_footer(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
         area,
     );
 }
-
 
 fn source_mode(interface: &str) -> &'static str {
     if interface.starts_with("file:") {

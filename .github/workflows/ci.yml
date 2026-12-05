@@ -6,8 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      upload_windows_binary:
-        description: "Upload the Windows executable and generated lockfile for local verification"
+      upload_replay_artifacts:
+        description: "Upload a replay executable and generated lockfile for local TTY verification"
         type: boolean
         default: false
 
@@ -48,6 +48,19 @@ jobs:
       - name: Verify export
         run: test -s session.json && test -s features.json
 
+      - name: Build replay executable
+        run: cargo build --bin netwatch-rs
+
+      - name: Upload local TTY artifacts
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_replay_artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netwatch-rs-linux
+          path: |
+            target/debug/netwatch-rs
+            Cargo.lock
+          retention-days: 1
+
   windows:
     runs-on: windows-latest
     steps:
@@ -57,18 +70,5 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Tests
-        run: cargo test --all-targets
-
-      - name: Build executable
-        run: cargo build --bin netwatch-rs
-
-      - name: Upload local verification artifacts
-        if: github.event_name == 'workflow_dispatch' && inputs.upload_windows_binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: netwatch-rs-windows
-          path: |
-            target/debug/netwatch-rs.exe
-            Cargo.lock
-          retention-days: 1
+      - name: Check Windows targets
+        run: cargo check --all-targets

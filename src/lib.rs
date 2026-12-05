@@ -1,6 +1,9 @@
 pub mod app;
 pub mod capture;
+pub mod config;
 pub mod detector;
 pub mod parser;
+pub mod reassembly;
 pub mod stats;
+pub mod timefmt;
 pub mod ui;

@@ -8,6 +8,7 @@ pub enum AnomalyKind {
     PortScan,
     SynSpike,
     DnsBurst,
+    FragmentOverlap,
 }
 
 impl AnomalyKind {
@@ -16,6 +17,7 @@ impl AnomalyKind {
             AnomalyKind::PortScan => "Port Scan",
             AnomalyKind::SynSpike => "SYN Spike",
             AnomalyKind::DnsBurst => "DNS Burst",
+            AnomalyKind::FragmentOverlap => "Fragment Overlap",
         }
     }
 }
@@ -38,13 +40,15 @@ impl Severity {
 #[derive(Clone, Debug, Serialize)]
 pub struct Alert {
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
     pub severity: Severity,
     pub kind: AnomalyKind,
     pub source_ip: IpAddr,
     pub detail: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetectorConfig {
     pub port_scan_ports: usize,
     pub port_scan_window: f64,
@@ -53,6 +57,10 @@ pub struct DetectorConfig {
     pub dns_burst_count: usize,
     pub dns_burst_window: f64,
     pub cooldown: f64,
+    pub adaptive: bool,
+    pub adaptive_k: f64,
+    pub adaptive_warmup_samples: usize,
+    pub adaptive_alpha: f64,
 }
 
 impl Default for DetectorConfig {
@@ -65,7 +73,50 @@ impl Default for DetectorConfig {
             dns_burst_count: 50,
             dns_burst_window: 10.0,
             cooldown: 10.0,
+            adaptive: false,
+            adaptive_k: 3.0,
+            adaptive_warmup_samples: 5,
+            adaptive_alpha: 0.2,
         }
+    }
+}
+
+impl DetectorConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port_scan_ports == 0 {
+            return Err("port_scan_ports must be at least 1".to_string());
+        }
+        if self.syn_spike_count == 0 {
+            return Err("syn_spike_count must be at least 1".to_string());
+        }
+        if self.dns_burst_count == 0 {
+            return Err("dns_burst_count must be at least 1".to_string());
+        }
+        if !self.port_scan_window.is_finite() || self.port_scan_window <= 0.0 {
+            return Err("port_scan_window must be > 0".to_string());
+        }
+        if !self.syn_spike_window.is_finite() || self.syn_spike_window <= 0.0 {
+            return Err("syn_spike_window must be > 0".to_string());
+        }
+        if !self.dns_burst_window.is_finite() || self.dns_burst_window <= 0.0 {
+            return Err("dns_burst_window must be > 0".to_string());
+        }
+        if !self.cooldown.is_finite() || self.cooldown < 0.0 {
+            return Err("cooldown must be >= 0".to_string());
+        }
+        if !self.adaptive_k.is_finite() || self.adaptive_k < 0.0 {
+            return Err("adaptive_k must be >= 0".to_string());
+        }
+        if self.adaptive_warmup_samples == 0 {
+            return Err("adaptive_warmup_samples must be at least 1".to_string());
+        }
+        if !self.adaptive_alpha.is_finite()
+            || self.adaptive_alpha <= 0.0
+            || self.adaptive_alpha > 1.0
+        {
+            return Err("adaptive_alpha must be in (0, 1]".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -101,12 +152,21 @@ struct Observation {
     is_dns_query: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct EwmaBaseline {
+    mean: f64,
+    variance: f64,
+    samples: usize,
+    last_sample_time: f64,
+}
+
 #[derive(Default)]
 pub struct AnomalyEngine {
     config: DetectorConfig,
     observations: VecDeque<Observation>,
     pending_syns: HashMap<FlowKey, VecDeque<f64>>,
     last_alert: HashMap<(AnomalyKind, IpAddr), f64>,
+    baselines: HashMap<(AnomalyKind, IpAddr), EwmaBaseline>,
     observed_count: u64,
 }
 
@@ -188,23 +248,24 @@ impl AnomalyEngine {
         }
 
         let (source, unique) = ports.into_iter().max_by_key(|(_, ports)| ports.len())?;
-        if unique.len() <= self.config.port_scan_ports {
-            return None;
-        }
-        if !self.allow(AnomalyKind::PortScan, source, time) {
-            return None;
-        }
+        let count = unique.len();
+        let detail = self.evaluate_rule(
+            AnomalyKind::PortScan,
+            source,
+            time,
+            count,
+            self.config.port_scan_ports,
+            self.config.port_scan_window,
+            "distinct ports",
+        )?;
 
         Some(Alert {
             timestamp_ms: (time * 1000.0) as u64,
+            timestamp: None,
             severity: Severity::Warn,
             kind: AnomalyKind::PortScan,
             source_ip: source,
-            detail: format!(
-                "{} distinct ports in {:.1}s",
-                unique.len(),
-                self.config.port_scan_window
-            ),
+            detail,
         })
     }
 
@@ -221,22 +282,23 @@ impl AnomalyEngine {
         }
 
         let (source, count) = counts.into_iter().max_by_key(|(_, count)| *count)?;
-        if count <= self.config.syn_spike_count {
-            return None;
-        }
-        if !self.allow(AnomalyKind::SynSpike, source, time) {
-            return None;
-        }
+        let detail = self.evaluate_rule(
+            AnomalyKind::SynSpike,
+            source,
+            time,
+            count,
+            self.config.syn_spike_count,
+            self.config.syn_spike_window,
+            "unacknowledged SYN",
+        )?;
 
         Some(Alert {
             timestamp_ms: (time * 1000.0) as u64,
+            timestamp: None,
             severity: Severity::Crit,
             kind: AnomalyKind::SynSpike,
             source_ip: source,
-            detail: format!(
-                "{} unacknowledged SYN in {:.1}s",
-                count, self.config.syn_spike_window
-            ),
+            detail,
         })
     }
 
@@ -249,20 +311,86 @@ impl AnomalyEngine {
         }
 
         let (source, count) = counts.into_iter().max_by_key(|(_, count)| *count)?;
-        if count <= self.config.dns_burst_count {
-            return None;
-        }
-        if !self.allow(AnomalyKind::DnsBurst, source, time) {
-            return None;
-        }
+        let detail = self.evaluate_rule(
+            AnomalyKind::DnsBurst,
+            source,
+            time,
+            count,
+            self.config.dns_burst_count,
+            self.config.dns_burst_window,
+            "queries",
+        )?;
 
         Some(Alert {
             timestamp_ms: (time * 1000.0) as u64,
+            timestamp: None,
             severity: Severity::Warn,
             kind: AnomalyKind::DnsBurst,
             source_ip: source,
-            detail: format!("{} queries in {:.1}s", count, self.config.dns_burst_window),
+            detail,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_rule(
+        &mut self,
+        kind: AnomalyKind,
+        source: IpAddr,
+        time: f64,
+        observed: usize,
+        static_floor: usize,
+        window: f64,
+        unit: &str,
+    ) -> Option<String> {
+        if !self.config.adaptive {
+            if observed <= static_floor || !self.allow(kind, source, time) {
+                return None;
+            }
+            return Some(format!("{} {} in {:.1}s", observed, unit, window));
+        }
+
+        let (mean, sigma, samples) = {
+            let entry = self.baselines.entry((kind, source)).or_default();
+            if entry.samples == 0 {
+                entry.mean = observed as f64;
+                entry.variance = 0.0;
+                entry.samples = 1;
+                entry.last_sample_time = time;
+                (entry.mean, 0.0, entry.samples)
+            } else if time - entry.last_sample_time >= window {
+                let prev_mean = entry.mean;
+                let prev_sigma = entry.variance.sqrt();
+                let prev_samples = entry.samples;
+                let x = observed as f64;
+                let diff = x - entry.mean;
+                let incr = self.config.adaptive_alpha * diff;
+                entry.mean += incr;
+                entry.variance =
+                    (1.0 - self.config.adaptive_alpha) * (entry.variance + diff * incr);
+                entry.samples += 1;
+                entry.last_sample_time = time;
+                (prev_mean, prev_sigma, prev_samples)
+            } else {
+                (entry.mean, entry.variance.sqrt(), entry.samples)
+            }
+        };
+
+        if samples < self.config.adaptive_warmup_samples {
+            return None;
+        }
+
+        let adaptive_threshold = mean + self.config.adaptive_k * sigma;
+        if (observed as f64) <= adaptive_threshold || observed <= static_floor {
+            return None;
+        }
+        if !self.allow(kind, source, time) {
+            return None;
+        }
+
+        Some(format!(
+            "{} {} in {:.1}s (observed {}, baseline {:.1}+/-{:.1})",
+            observed, unit, window, observed, mean, sigma
+        ))
     }
 
     fn allow(&mut self, kind: AnomalyKind, source: IpAddr, time: f64) -> bool {

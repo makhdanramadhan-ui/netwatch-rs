@@ -22,6 +22,7 @@ fn event(
 ) -> PacketEvent {
     PacketEvent {
         timestamp_ms,
+        timestamp: None,
         protocol,
         src_ip: src,
         dst_ip: dst,
@@ -35,6 +36,8 @@ fn event(
         icmp_type: None,
         icmp_code: None,
         dns_query: dns_query.map(str::to_string),
+        tls_sni: None,
+        http_host: None,
         length: 60,
         ttl: Some(64),
     }
@@ -206,6 +209,7 @@ fn custom_thresholds_are_honoured() {
         dns_burst_window: 10.0,
         dns_burst_count: 500,
         cooldown: 1.0,
+        ..DetectorConfig::default()
     };
     let mut engine = AnomalyEngine::new(config);
     let attacker = ip("10.0.0.99");
@@ -233,6 +237,71 @@ fn custom_thresholds_are_honoured() {
             .count(),
         1
     );
+}
+
+#[test]
+fn adaptive_mode_learns_baseline_and_alerts_on_spike_after_warmup() {
+    let config = DetectorConfig {
+        port_scan_ports: 4,
+        port_scan_window: 2.0,
+        syn_spike_count: 500,
+        dns_burst_count: 500,
+        cooldown: 1.0,
+        adaptive: true,
+        adaptive_k: 3.0,
+        adaptive_warmup_samples: 4,
+        adaptive_alpha: 0.25,
+        ..DetectorConfig::default()
+    };
+    let mut engine = AnomalyEngine::new(config);
+    let host = ip("10.0.0.50");
+    let target = ip("192.168.1.10");
+    let mut warmup_alerts = Vec::new();
+
+    for window in 0..5u64 {
+        let base_ms = 1_000 + window * 2_500;
+        for port in 0..3u16 {
+            warmup_alerts.extend(engine.observe(&event(
+                base_ms + port as u64 * 100,
+                host,
+                target,
+                Protocol::Tcp,
+                40_000 + port,
+                80 + port,
+                true,
+                false,
+                None,
+            )));
+        }
+    }
+    assert!(
+        warmup_alerts
+            .iter()
+            .all(|alert| alert.kind != AnomalyKind::PortScan),
+        "steady traffic must not trigger adaptive port scan alerts"
+    );
+
+    let mut spike_alerts = Vec::new();
+    let spike_base = 14_000u64;
+    for port in 0..10u16 {
+        spike_alerts.extend(engine.observe(&event(
+            spike_base + port as u64 * 20,
+            host,
+            target,
+            Protocol::Tcp,
+            50_000 + port,
+            1_000 + port,
+            true,
+            false,
+            None,
+        )));
+    }
+    let spike = spike_alerts
+        .iter()
+        .find(|alert| alert.kind == AnomalyKind::PortScan)
+        .expect("adaptive alert on spike after warmup");
+    assert!(spike.detail.contains("observed 5"));
+    assert!(spike.detail.contains("baseline "));
 }
 
 #[test]

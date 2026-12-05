@@ -1,0 +1,11 @@
+port_scan_ports = 15
+port_scan_window = 5.0
+syn_spike_count = 50
+syn_spike_window = 1.0
+dns_burst_count = 50
+dns_burst_window = 10.0
+cooldown = 10.0
+adaptive = false
+adaptive_k = 3.0
+adaptive_warmup_samples = 5
+adaptive_alpha = 0.2

@@ -593,9 +593,7 @@ impl TcpStreamInspector {
 }
 
 fn looks_like_partial_tls_or_http(payload: &[u8]) -> bool {
-    if payload.first() == Some(&0x16)
-        && (payload.len() == 1 || payload.get(1) == Some(&0x03))
-    {
+    if payload.first() == Some(&0x16) && (payload.len() == 1 || payload.get(1) == Some(&0x03)) {
         return true;
     }
     const METHODS: [&[u8]; 9] = [

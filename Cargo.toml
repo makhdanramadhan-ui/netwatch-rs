@@ -13,8 +13,12 @@ clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 etherparse = "0.21"
 jiff = "0.2"
+localzone = { version = "0.3.1", features = ["win_zones"] }
 pcap = "2.5"
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_Time"] }

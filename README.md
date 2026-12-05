@@ -15,7 +15,7 @@ Proyek ini dibuat untuk mendemonstrasikan pemahaman parsing paket Layer 2–4 da
 - Reassembly fragmen IPv4 dan IPv6 (dengan batas ukuran datagram, batas memori/entri global, timeout 30 detik, dan deteksi fragmen tumpang tindih).
 - Statistik 60 detik: PPS, throughput, sparkline, distribusi protokol, statistik fragmen, top talkers, dan top domains (`DNS`, `SNI`, `HTTP`).
 - Mini-IDS: port scan, SYN spike tanpa pasangan ACK, DNS query burst, fragmen IP tumpang tindih, serta mode baseline adaptif (`--adaptive`) berbasis EWMA per host.
-- Timestamp otomatis memakai zona waktu lokal OS (seperti `WIB`, `WITA`, `WIT`, atau offset numerik jika tzdata tidak memiliki singkatan), dengan opsi `--utc` atau `--tz <IANA>`.
+- Timestamp otomatis memakai zona waktu lokal OS (zona Windows dipetakan menurut wilayah pengguna, termasuk `WIB`, `WITA`, dan `WIT`), dengan opsi `--utc` atau `--tz <IANA>`.
 - TUI interaktif: filter protokol, pause, tab alert, dan ekspor JSON/CSV (ISO 8601 dengan offset zona waktu + field epoch).
 - Pipeline capture → bounded channel → reassembly + parser/stats/detector → state → TUI.
 
@@ -74,7 +74,7 @@ cargo run --release -- --interface eth0
 | DNS Burst | lebih dari 50 query DNS per host | 10 detik | WARN |
 | Fragment Overlap | fragmen IPv4/IPv6 tumpang tindih (pola teardrop) | per datagram | WARN |
 
-Pasangan ACK dicari dari arah sebaliknya pada 4-tuple yang sama. Alert diberi cooldown 10 detik per aturan dan per IP agar satu insiden tidak membanjiri panel. Semua ambang dapat diatur lewat flag CLI atau file TOML (`--config`), dengan prioritas `flag > file > default`. Pada mode `--adaptive`, sistem mempelajari rata-rata dan varians EWMA per host selama fase pemanasan sebelum memicu alert.
+Pasangan ACK dicari dari arah sebaliknya pada 4-tuple yang sama. Alert diberi cooldown 10 detik per aturan dan per IP agar satu insiden tidak membanjiri panel. Semua ambang dapat diatur lewat flag CLI atau file TOML (`--config`), dengan prioritas `flag > file > default`. Pada mode `--adaptive`, sistem mempelajari rata-rata dan varians EWMA per host selama fase pemanasan; alertnya diberi awalan `[ADAPTIVE]` dan memuat nilai observed serta baseline.
 
 ## Arsitektur
 

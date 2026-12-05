@@ -14,6 +14,10 @@ impl Default for TimeFormatter {
 
 impl TimeFormatter {
     pub fn system() -> Self {
+        #[cfg(windows)]
+        if let Some(tz) = windows_system_timezone() {
+            return Self { tz };
+        }
         Self {
             tz: TimeZone::system(),
         }
@@ -78,6 +82,49 @@ impl TimeFormatter {
     }
 }
 
+fn windows_timezone(zone: &str, territory: Option<&str>) -> Option<TimeZone> {
+    let iana = territory
+        .and_then(|territory| localzone::win_zone_to_iana(zone, Some(territory)))
+        .or_else(|| localzone::win_zone_to_iana(zone, None))?;
+    TimeZone::get(iana).ok()
+}
+
+#[cfg(windows)]
+fn windows_system_timezone() -> Option<TimeZone> {
+    use windows_sys::Win32::Globalization::GetUserDefaultGeoName;
+    use windows_sys::Win32::System::Time::{
+        GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION,
+    };
+
+    let mut information = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    if unsafe { GetDynamicTimeZoneInformation(&mut information) } == u32::MAX {
+        return None;
+    }
+    let key_len = information
+        .TimeZoneKeyName
+        .iter()
+        .position(|unit| *unit == 0)?;
+    let windows_zone = String::from_utf16(&information.TimeZoneKeyName[..key_len]).ok()?;
+
+    let required = unsafe { GetUserDefaultGeoName(std::ptr::null_mut(), 0) };
+    if required <= 0 {
+        return None;
+    }
+    let mut geo_name = vec![0u16; required as usize + 1];
+    let copied =
+        unsafe { GetUserDefaultGeoName(geo_name.as_mut_ptr(), geo_name.len() as i32) };
+    if copied <= 0 {
+        return None;
+    }
+    let geo_len = geo_name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(copied as usize)
+        .min(geo_name.len());
+    let territory = String::from_utf16(&geo_name[..geo_len]).ok()?;
+    windows_timezone(&windows_zone, Some(&territory))
+}
+
 fn format_numeric_offset(total_seconds: i32) -> String {
     let sign = if total_seconds >= 0 { '+' } else { '-' };
     let abs = total_seconds.unsigned_abs();
@@ -124,5 +171,18 @@ mod tests {
     #[test]
     fn rejects_invalid_iana_timezone() {
         assert!(TimeFormatter::from_iana("Invalid/Zone_Does_Not_Exist").is_err());
+    }
+
+    #[test]
+    fn maps_windows_zones_by_cldr_territory() {
+        for (windows_zone, territory, expected) in [
+            ("SE Asia Standard Time", "ID", "Asia/Jakarta"),
+            ("SE Asia Standard Time", "TH", "Asia/Bangkok"),
+            ("Singapore Standard Time", "ID", "Asia/Makassar"),
+            ("Tokyo Standard Time", "ID", "Asia/Jayapura"),
+        ] {
+            let timezone = windows_timezone(windows_zone, Some(territory)).unwrap();
+            assert_eq!(timezone.iana_name(), Some(expected));
+        }
     }
 }

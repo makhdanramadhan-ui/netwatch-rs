@@ -388,7 +388,7 @@ impl AnomalyEngine {
         }
 
         Some(format!(
-            "{} {} in {:.1}s (observed {}, baseline {:.1}+/-{:.1})",
+            "[ADAPTIVE] {} {} in {:.1}s (observed {}, baseline {:.1}+/-{:.1})",
             observed, unit, window, observed, mean, sigma
         ))
     }

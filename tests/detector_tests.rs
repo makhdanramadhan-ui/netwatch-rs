@@ -237,6 +237,13 @@ fn custom_thresholds_are_honoured() {
             .count(),
         1
     );
+
+    let static_scan = alerts
+        .iter()
+        .find(|alert| alert.kind == AnomalyKind::PortScan)
+        .unwrap();
+    assert!(!static_scan.detail.contains("baseline"));
+    assert!(!static_scan.detail.contains("[ADAPTIVE]"));
 }
 
 #[test]
@@ -302,6 +309,7 @@ fn adaptive_mode_learns_baseline_and_alerts_on_spike_after_warmup() {
         .expect("adaptive alert on spike after warmup");
     assert!(spike.detail.contains("observed 5"));
     assert!(spike.detail.contains("baseline "));
+    assert!(spike.detail.starts_with("[ADAPTIVE]"));
 }
 
 #[test]

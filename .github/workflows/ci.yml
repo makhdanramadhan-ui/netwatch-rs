@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      upload_windows_binary:
+        description: "Upload the Windows executable and generated lockfile for local verification"
+        type: boolean
+        default: false
 
 jobs:
   verify:
@@ -36,5 +41,34 @@ jobs:
       - name: Features fixture smoke test
         run: cargo run --quiet -- --pcap tests/fixtures/sample_features.pcap --adaptive --tz Asia/Jakarta --export features.json
 
+
+      - name: Verify feature domains and adaptive alert
+        run: >-
+          python3 -c 'import json; d=json.load(open("features.json")); domains={(x["domain"],x["source"]) for x in d["summary"]["top_domains"]}; expected={("ipv4-frag.example.org","dns"),("ipv6-frag.example.org","dns"),("github.com","sni"),("api.crates.io","sni"),("docs.rs","http")}; assert expected <= domains; assert any(a["kind"]=="PortScan" and a["detail"].startswith("[ADAPTIVE]") and "observed" in a["detail"] and "baseline" in a["detail"] for a in d["alerts"]); assert d["summary"]["fragment_stats"]["reassembled_datagrams"] == 2'
       - name: Verify export
         run: test -s session.json && test -s features.json
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --all-targets
+
+      - name: Build executable
+        run: cargo build --bin netwatch-rs
+
+      - name: Upload local verification artifacts
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_windows_binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: netwatch-rs-windows
+          path: |
+            target/debug/netwatch-rs.exe
+            Cargo.lock
+          retention-days: 1

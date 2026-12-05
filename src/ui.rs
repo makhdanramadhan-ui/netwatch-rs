@@ -61,6 +61,7 @@ pub fn draw(frame: &mut Frame, snapshot: &AppSnapshot) {
 
 fn render_header(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
     let status = snapshot.status.as_str();
+    let source = source_mode(&snapshot.interface);
     let status_color = match status {
         "RUNNING" => Color::Green,
         "FINISHED" => Color::Cyan,
@@ -89,10 +90,16 @@ fn render_header(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
             format_bytes(snapshot.stats.bytes_per_sec)
         )),
         Span::styled(
-            if snapshot.paused { "PAUSED" } else { "LIVE" },
+            if snapshot.paused {
+                "PAUSED"
+            } else {
+                source
+            },
             Style::default()
                 .fg(if snapshot.paused {
                     WARNING
+                } else if source == "REPLAY" {
+                    Color::Cyan
                 } else {
                     Color::Green
                 })
@@ -111,9 +118,9 @@ fn render_dashboard(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
     let left = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(28),
-            Constraint::Percentage(36),
-            Constraint::Percentage(36),
+            Constraint::Percentage(20),
+            Constraint::Percentage(30),
+            Constraint::Percentage(50),
         ])
         .split(columns[0]);
     let right = Layout::default()
@@ -369,6 +376,14 @@ fn render_footer(frame: &mut Frame, area: Rect, snapshot: &AppSnapshot) {
     );
 }
 
+
+fn source_mode(interface: &str) -> &'static str {
+    if interface.starts_with("file:") {
+        "REPLAY"
+    } else {
+        "LIVE"
+    }
+}
 fn protocol_color(protocol: Protocol) -> Color {
     match protocol {
         Protocol::Tcp => Color::Cyan,
@@ -376,5 +391,16 @@ fn protocol_color(protocol: Protocol) -> Color {
         Protocol::Dns => Color::LightYellow,
         Protocol::Icmp => Color::LightMagenta,
         Protocol::Other => MUTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_replay_from_live_capture() {
+        assert_eq!(source_mode("file:sample.pcap"), "REPLAY");
+        assert_eq!(source_mode("Ethernet"), "LIVE");
     }
 }

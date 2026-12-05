@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       upload_replay_artifacts:
-        description: "Upload a replay executable and generated lockfile for local TTY verification"
+        description: "Upload a Linux replay binary, libpcap, and generated lockfile for local TTY verification"
         type: boolean
         default: false
 
@@ -51,6 +51,12 @@ jobs:
       - name: Build replay executable
         run: cargo build --bin netwatch-rs
 
+      - name: Bundle libpcap for WSL replay
+        run: |
+          pcap=$(ldconfig -p | awk '/libpcap\.so\.0\.8/{print $NF; exit}')
+          test -n "$pcap"
+          cp "$pcap" target/debug/libpcap.so.0.8
+
       - name: Upload local TTY artifacts
         if: github.event_name == 'workflow_dispatch' && inputs.upload_replay_artifacts
         uses: actions/upload-artifact@v4
@@ -58,6 +64,7 @@ jobs:
           name: netwatch-rs-linux
           path: |
             target/debug/netwatch-rs
+            target/debug/libpcap.so.0.8
             Cargo.lock
           retention-days: 1
 

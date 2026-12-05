@@ -82,6 +82,7 @@ impl TimeFormatter {
     }
 }
 
+#[cfg(any(windows, test))]
 fn windows_timezone(zone: &str, territory: Option<&str>) -> Option<TimeZone> {
     let iana = territory
         .and_then(|territory| localzone::win_zone_to_iana(zone, Some(territory)))

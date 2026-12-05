@@ -98,7 +98,7 @@ Capture memakai `try_send`: jika antrean penuh, paket dihitung sebagai drop, buk
 Pengukuran parser sintetis: `cargo test --release --test detector_tests parser_throughput -- --ignored --nocapture` memproses 100.000 frame Ethernet/IPv4/UDP.
 
 ```text
-parser throughput: 20,461,614 packets/s (100,000 synthetic frames, release build, Windows x86_64, 2026-12-05)
+parser throughput: 22,878,060 packets/s (100,000 synthetic frames, release build, Windows x86_64, 2026-12-05)
 ```
 
 Angka ini hanya mengukur parser, bukan kapasitas capture live dari interface.

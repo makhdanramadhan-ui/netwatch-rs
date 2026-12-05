@@ -500,6 +500,11 @@ impl TcpStreamInspector {
         self.flows.len()
     }
 
+    fn remove_flow(&mut self, key: TcpFlowKey) {
+        self.flows.remove(&key);
+        self.order.retain(|queued| *queued != key);
+    }
+
     pub fn expire(&mut self, now_ms: u64) {
         while let Some(front) = self.order.front().copied() {
             let Some(entry) = self.flows.get(&front) else {
@@ -535,7 +540,7 @@ impl TcpStreamInspector {
         };
 
         if flags.fin || flags.rst {
-            self.flows.remove(&key);
+            self.remove_flow(key);
             return (None, None);
         }
 
@@ -554,7 +559,7 @@ impl TcpStreamInspector {
                 None
             };
             if sni.is_some() || host.is_some() || buf.data.len() >= self.max_buffer_bytes {
-                self.flows.remove(&key);
+                self.remove_flow(key);
             }
             return (sni, host);
         }
@@ -588,7 +593,9 @@ impl TcpStreamInspector {
 }
 
 fn looks_like_partial_tls_or_http(payload: &[u8]) -> bool {
-    if payload.len() >= 2 && payload[0] == 0x16 && payload[1] == 0x03 {
+    if payload.first() == Some(&0x16)
+        && (payload.len() == 1 || payload.get(1) == Some(&0x03))
+    {
         return true;
     }
     const METHODS: [&[u8]; 9] = [
@@ -602,7 +609,10 @@ fn looks_like_partial_tls_or_http(payload: &[u8]) -> bool {
         b"CONNECT ",
         b"TRACE ",
     ];
-    METHODS.iter().any(|m| payload.starts_with(m))
+    !payload.is_empty()
+        && METHODS
+            .iter()
+            .any(|method| method.starts_with(payload) || payload.starts_with(method))
 }
 
 pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
@@ -992,6 +1002,44 @@ mod tests {
     fn extracts_http_host_header() {
         let req = b"GET /index.html HTTP/1.1\r\nHost: Docs.Rs:8080\r\nUser-Agent: test\r\n\r\n";
         assert_eq!(parse_http_host(req).as_deref(), Some("docs.rs"));
+    }
+
+    #[test]
+    fn buffers_single_byte_tls_prefix_and_removes_completed_flow_state() {
+        let hello = tls_client_hello("example.com");
+        let mut inspector = TcpStreamInspector::default();
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        for offset in 0..100u16 {
+            let src_port = 50_000 + offset;
+            let (first_sni, first_host) = inspector.inspect(
+                1_000,
+                src,
+                src_port,
+                dst,
+                8443,
+                TcpFlags::default(),
+                &hello[..1],
+            );
+            assert_eq!(first_sni, None);
+            assert_eq!(first_host, None);
+
+            let (sni, host) = inspector.inspect(
+                1_001,
+                src,
+                src_port,
+                dst,
+                8443,
+                TcpFlags::default(),
+                &hello[1..],
+            );
+            assert_eq!(sni.as_deref(), Some("example.com"));
+            assert_eq!(host, None);
+        }
+
+        assert_eq!(inspector.active_flows(), 0);
+        assert!(inspector.order.is_empty());
     }
 
     #[test]

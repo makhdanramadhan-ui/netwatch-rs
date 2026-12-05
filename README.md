@@ -11,11 +11,13 @@ Proyek ini dibuat untuk mendemonstrasikan pemahaman parsing paket Layer 2–4 da
 ## Fitur
 
 - Capture live lewat `pcap`, termasuk loopback `DLT_NULL` di Windows, dan replay offline `.pcap` (classic pcap, little/big endian, mikro/nanodetik).
-- Parser aman untuk Ethernet, loopback `DLT_NULL`, Raw IP, Linux SLL, IPv4, IPv6, TCP flags, UDP, ICMP/ICMPv6, dan nama domain dari DNS query port 53.
-- Statistik 60 detik: PPS, throughput, sparkline, distribusi protokol, dan top talkers.
-- Mini-IDS: port scan, SYN spike tanpa pasangan ACK, dan DNS query burst.
-- TUI interaktif: filter protokol, pause, tab alert, dan ekspor JSON/CSV.
-- Pipeline capture → bounded channel → parser/stats/detector → state → TUI.
+- Parser aman untuk Ethernet, loopback `DLT_NULL`, Raw IP, Linux SLL, IPv4, IPv6, TCP flags, UDP, ICMP/ICMPv6, nama domain dari DNS query port 53, TLS ClientHello SNI di port TCP mana saja (termasuk yang terpecah di beberapa segmen TCP), serta header `Host` HTTP/1.x plaintext.
+- Reassembly fragmen IPv4 dan IPv6 (dengan batas ukuran datagram, batas memori/entri global, timeout 30 detik, dan deteksi fragmen tumpang tindih).
+- Statistik 60 detik: PPS, throughput, sparkline, distribusi protokol, statistik fragmen, top talkers, dan top domains (`DNS`, `SNI`, `HTTP`).
+- Mini-IDS: port scan, SYN spike tanpa pasangan ACK, DNS query burst, fragmen IP tumpang tindih, serta mode baseline adaptif (`--adaptive`) berbasis EWMA per host.
+- Timestamp otomatis memakai zona waktu lokal OS (seperti `WIB`, `WITA`, `WIT`, atau offset numerik jika tzdata tidak memiliki singkatan), dengan opsi `--utc` atau `--tz <IANA>`.
+- TUI interaktif: filter protokol, pause, tab alert, dan ekspor JSON/CSV (ISO 8601 dengan offset zona waktu + field epoch).
+- Pipeline capture → bounded channel → reassembly + parser/stats/detector → state → TUI.
 
 ## Mulai cepat
 
@@ -43,6 +45,15 @@ cargo run --release -- --interface eth0
 | `-i, --interface NAME` | Interface live yang dipakai. |
 | `--pcap FILE` | Replay file pcap offline; tidak memerlukan hak raw capture. |
 | `-e, --export FILE` | Ekspor laporan saat keluar. `.csv` menulis alert; ekstensi lain menulis JSON lengkap. |
+| `--utc` | Paksa tampilan dan ekspor timestamp memakai UTC. |
+| `--tz IANA` | Override zona waktu lokal dengan nama IANA (mis. `Asia/Jakarta`). |
+| `--config FILE` | File konfigurasi TOML untuk threshold detektor (lihat `netwatch.example.toml`). |
+| `--adaptive` | Aktifkan baseline adaptif EWMA per host (alert saat melebihi `baseline + k*sigma` dan ambang statis). |
+| `--port-scan-ports N`, `--port-scan-window SECS` | Ambang dan window deteksi port scan. |
+| `--syn-spike-count N`, `--syn-spike-window SECS` | Ambang dan window deteksi SYN spike. |
+| `--dns-burst-count N`, `--dns-burst-window SECS` | Ambang dan window deteksi DNS burst. |
+| `--cooldown SECS` | Cooldown antar alert untuk aturan dan IP yang sama. |
+| `--adaptive-k K`, `--adaptive-warmup-samples N`, `--adaptive-alpha ALPHA` | Parameter baseline adaptif (`mean + k*sigma`, jumlah sampel pemanasan, faktor EWMA). |
 
 ## Kontrol keyboard
 
@@ -61,8 +72,9 @@ cargo run --release -- --interface eth0
 | Port Scan | lebih dari 15 port tujuan unik per IP sumber | 5 detik | WARN |
 | SYN Spike | lebih dari 50 SYN tanpa pasangan ACK | 1 detik | CRIT |
 | DNS Burst | lebih dari 50 query DNS per host | 10 detik | WARN |
+| Fragment Overlap | fragmen IPv4/IPv6 tumpang tindih (pola teardrop) | per datagram | WARN |
 
-Pasangan ACK dicari dari arah sebaliknya pada 4-tuple yang sama. Alert diberi cooldown 10 detik per aturan dan per IP agar satu insiden tidak membanjiri panel. Ambang bisa diubah lewat `DetectorConfig` di `src/detector.rs`.
+Pasangan ACK dicari dari arah sebaliknya pada 4-tuple yang sama. Alert diberi cooldown 10 detik per aturan dan per IP agar satu insiden tidak membanjiri panel. Semua ambang dapat diatur lewat flag CLI atau file TOML (`--config`), dengan prioritas `flag > file > default`. Pada mode `--adaptive`, sistem mempelajari rata-rata dan varians EWMA per host selama fase pemanasan sebelum memicu alert.
 
 ## Arsitektur
 
@@ -86,18 +98,17 @@ Capture memakai `try_send`: jika antrean penuh, paket dihitung sebagai drop, buk
 Pengukuran parser sintetis: `cargo test --release --test detector_tests parser_throughput -- --ignored --nocapture` memproses 100.000 frame Ethernet/IPv4/UDP.
 
 ```text
-parser throughput: 19,600,541 packets/s (100,000 synthetic frames, release build, Windows x86_64, 2026-11-22)
+parser throughput: 20,461,614 packets/s (100,000 synthetic frames, release build, Windows x86_64, 2026-12-05)
 ```
 
 Angka ini hanya mengukur parser, bukan kapasitas capture live dari interface.
 
 ## Known limitations
 
-- Hanya membaca header dan metadata; tidak melakukan dekripsi TLS atau inspeksi payload aplikasi selain nama domain DNS query.
-- Deteksi berbasis rule dan threshold, bukan ML; threshold perlu disesuaikan dengan trafik normal lingkungan nyata.
-- Reassembly IP fragments tidak dilakukan; paket fragmen masih dihitung sebagai trafik tetapi L4 tidak dibaca.
+- Hanya membaca header dan metadata plaintext (DNS query, TLS ClientHello SNI, HTTP/1.x `Host`); tidak melakukan dekripsi TLS.
+- QUIC SNI (UDP/443 terenkripsi) belum diparsing.
+- Deteksi berbasis rule, threshold, dan baseline statistik EWMA, bukan model ML.
 - Live capture pada Windows memerlukan driver Npcap; mode `--pcap` tetap bekerja tanpa driver.
-- Timestamp TUI ditampilkan dalam UTC berdasarkan UNIX epoch, bukan timezone lokal.
 
 ## Build dan test
 
